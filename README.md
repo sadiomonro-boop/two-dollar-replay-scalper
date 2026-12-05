@@ -16,11 +16,11 @@ Node 22.18 or later runs the TypeScript directly (no build, no dependencies, sta
 
 ## Strategy
 
-Measured on the dev window (128,058 events, 1,123 coins created in-window): a coin whose first 3 trades are all buys reaches +20% before −6% within the next 20 trades 54% of the time, for about +9% expected value per trade before fees. Chasing the same coins later (+6% over 8 trades) won only 18% — the edge lives in the first few trades, so this bot enters exactly on trade 3 and never chases.
+Measured on the dev window (128,058 events, 1,123 coins created in-window): a coin whose first 3 trades are all buys reaches +20% before −6% within the next 20 trades 54% of the time. Chasing the same coins later (+6% over 8 trades) won only 18% — the edge lives in the first few trades, so this bot enters exactly on trade 3 and never chases. The 2-slot fill latency costs ~8% of entry price, so the exits are set wide (+60% / −15% over 60 trades): a latency-aware replay says wide exits earn ~+9.5% per trade net of fees, narrow ones ~+0.5%.
 
 - **Entry:** the mint's 3rd trade arrives, all 3 first trades are buys, the mint's CreateEvent was seen in this run, and the real SOL reserve is at least 1 SOL.
 - **Size:** min(0.08 SOL, 1% of the mint's real SOL reserve) per buy, at most 5 open positions, one buy per mint.
-- **Exit:** sell everything at +20%, at −6% from entry, or after 20 further trades / 1200 slots (~8 minutes), whichever comes first. Completed curves are closed by the harness.
+- **Exit:** sell everything at +60%, at −15% from entry, or after 60 further trades / 3600 slots (~24 minutes), whichever comes first. Sells never refuse on slippage, so an exit in a dump always fills instead of retrying lower. Completed curves are closed by the harness.
 - **Determinism:** every decision comes only from the hello message and the batches; no clock, no environment, no unseeded randomness — the two graded executions produce byte-identical action logs.
 
 ---

@@ -7,6 +7,13 @@
 // +9% expected value per trade before fees. Momentum-chasing the same coins
 // later (v1: +6% over 8 trades) won only 18% — the edge lives in the first
 // few trades, so the bot enters exactly on trade 3 and never chases.
+//   * The 2-slot fill latency is expensive: the price typically runs ~8% between
+//     the 3rd trade and the fill, so the exits are set WIDE (+60% / -15% over
+//     60 trades) — a narrow stop just pays the latency twice. A latency-aware
+//     replay of the same signal says wide exits earn ~+9.5% per trade net of
+//     fees, narrow ones ~+0.5%.
+//   * Sells never refuse on slippage: a sell rejected in a dump and retried a
+//     batch later fills far below the stop, so exits accept any fill price.
 //   * Watch every TradeEvent. For each mint created in this run, keep the sides
 //     of its first trades and the latest reserves.
 //   * Buy on the batch where a mint's 3rd trade arrives, when all 3 trades are
@@ -14,11 +21,12 @@
 //     1% of the real reserve, can be at least 0.01 SOL — the round-trip bar).
 //   * Size: min(0.08 SOL, 1% of real reserve), one buy per mint, max 5 open
 //     positions.
-//   * Exit: sell everything at +20% (take profit), at -6% (stop-loss), or after
-//     20 further trades / 1200 slots (~8 minutes), whichever comes first.
+//   * Exit: sell everything at +60% (take profit), at -15% (stop-loss), or after
+//     60 further trades / 3600 slots (~24 minutes), whichever comes first.
 //     The harness closes positions itself on CompleteEvent / end of data.
-//   * Fees are ~1.25% per side plus a small tx fee, so the +20%/-6% asymmetry
-//     on a 54% win rate is what has to pay for the round trips.
+//   * Fees are ~1.25% per side plus a small tx fee, so the +60%/-15% asymmetry
+//     on a ~21% win rate plus the positive drift of survivors is what has to
+//     pay for the round trips.
 //
 // Determinism: every decision comes only from the hello message and the batches
 // the harness sends. No clock, no environment, no unseeded randomness. Map
@@ -40,12 +48,12 @@ const MIN_BUY_LAMPORTS = 10_000_000n; // 0.01 SOL: the round-trip bar, per coin
 const MIN_REAL_RESERVE = 1_000_000_000n; // 1 SOL: so 1% of it clears MIN_BUY
 const SNIPER_TRADES = 3; // enter on exactly this trade number of a fresh coin
 const SNIPER_MIN_BUYS = 3; // ...and all of those trades must be buys
-const TAKE_PROFIT = 0.2; // +20%: sell everything
-const STOP_LOSS = 0.06; // -6% from entry: sell everything
-const MAX_HOLD_TRADES = 20; // 20 further trades after entry, then exit
-const MAX_HOLD_SLOTS = 1200; // ~8 minutes at ~0.4s per slot, then exit
+const TAKE_PROFIT = 0.6; // +60%: sell everything
+const STOP_LOSS = 0.15; // -15% from entry: sell everything
+const MAX_HOLD_TRADES = 60; // 60 further trades after entry, then exit
+const MAX_HOLD_SLOTS = 3600; // ~24 minutes at ~0.4s per slot, then exit
 const BUY_SLIPPAGE_BPS = 500;
-const SELL_SLIPPAGE_BPS = 1000;
+const SELL_SLIPPAGE_BPS = 10000; // never refuse a sell: a rejected exit in a dump fills far worse on retry
 const MAX_POSITIONS = 5;
 const MAX_ORDERS_PER_BATCH = 16;
 
