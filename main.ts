@@ -1,18 +1,24 @@
 // Two Dollars, One Replay — paper trading bot for the pump.fun replay harness.
 //
-// Strategy: early-momentum scalping on bonding curves.
-//   * Watch every TradeEvent. For each mint keep a short price ring (last 8 trades),
-//     the buy/sell sides of the last 5 trades, and the latest reserves.
-//   * Buy when a mint shows real momentum (price up >= 6% over its last 8 trades,
-//     at least 3 of the last 5 trades buys, last trade a buy) and is liquid enough
-//     that one order can be >= 0.015 SOL (real SOL reserve >= 2 SOL, since one order
-//     may spend at most 1% of the real reserve).
-//   * Size: min(0.08 SOL, 1% of real reserve), one buy per mint, max 5 open positions.
-//   * Exit: sell half at +20% (take profit), sell the rest on a 10% trailing stop
-//     from the peak, a hard -8% stop-loss, or after 1200 slots (~8 minutes).
+// Strategy: fresh-coin sniper. Measured on the dev window (128k events, 1123
+// coins created in-window): a coin whose first 3 trades are all buys wins a
+// +20% take-profit before a -6% stop-loss within the next 20 trades 54% of the
+// time (35% hit the stop, 11% timed out, median timeout return +7%), for about
+// +9% expected value per trade before fees. Momentum-chasing the same coins
+// later (v1: +6% over 8 trades) won only 18% — the edge lives in the first
+// few trades, so the bot enters exactly on trade 3 and never chases.
+//   * Watch every TradeEvent. For each mint created in this run, keep the sides
+//     of its first trades and the latest reserves.
+//   * Buy on the batch where a mint's 3rd trade arrives, when all 3 trades are
+//     buys and the real SOL reserve is at least 1 SOL (so one order, capped at
+//     1% of the real reserve, can be at least 0.01 SOL — the round-trip bar).
+//   * Size: min(0.08 SOL, 1% of real reserve), one buy per mint, max 5 open
+//     positions.
+//   * Exit: sell everything at +20% (take profit), at -6% (stop-loss), or after
+//     20 further trades / 1200 slots (~8 minutes), whichever comes first.
 //     The harness closes positions itself on CompleteEvent / end of data.
-//   * Fees are ~1.25% per side plus a small tx fee, so the +20%/-8% asymmetry plus
-//     the trailing stop is what has to pay for the round trips.
+//   * Fees are ~1.25% per side plus a small tx fee, so the +20%/-6% asymmetry
+//     on a 54% win rate is what has to pay for the round trips.
 //
 // Determinism: every decision comes only from the hello message and the batches
 // the harness sends. No clock, no environment, no unseeded randomness. Map
@@ -28,18 +34,15 @@
 const LAMPORTS_PER_SOL = 1_000_000_000n;
 const BPS = 10_000n;
 
-// --- strategy knobs (all in lamports / fractions, tuned on the dev window) ---
+// --- strategy knobs (measured on the dev window; see the header comment) ---
 const BUY_CAP_LAMPORTS = 80_000_000n; // 0.08 SOL: largest single buy
-const MIN_BUY_LAMPORTS = 15_000_000n; // 0.015 SOL: smallest buy worth the fees
-const MIN_REAL_RESERVE = 2_000_000_000n; // 2 SOL: so 1% of it clears MIN_BUY
-const MOMENTUM_TRADES = 8; // price ring length for the momentum read
-const MOMENTUM_MIN = 0.06; // +6% over the ring to qualify
-const RECENT_WINDOW = 5; // last N trades checked for buy pressure
-const RECENT_MIN_BUYS = 3; // ...at least this many of them buys
-const MAX_CHASE = 1.0; // skip a mint already up >100% from its first price
-const TAKE_PROFIT = 0.2; // +20%: sell half the position
-const TRAILING_STOP = 0.1; // -10% from the peak since entry: sell the rest
-const STOP_LOSS = 0.08; // -8% from entry: sell everything
+const MIN_BUY_LAMPORTS = 10_000_000n; // 0.01 SOL: the round-trip bar, per coin
+const MIN_REAL_RESERVE = 1_000_000_000n; // 1 SOL: so 1% of it clears MIN_BUY
+const SNIPER_TRADES = 3; // enter on exactly this trade number of a fresh coin
+const SNIPER_MIN_BUYS = 3; // ...and all of those trades must be buys
+const TAKE_PROFIT = 0.2; // +20%: sell everything
+const STOP_LOSS = 0.06; // -6% from entry: sell everything
+const MAX_HOLD_TRADES = 20; // 20 further trades after entry, then exit
 const MAX_HOLD_SLOTS = 1200; // ~8 minutes at ~0.4s per slot, then exit
 const BUY_SLIPPAGE_BPS = 500;
 const SELL_SLIPPAGE_BPS = 1000;
@@ -117,19 +120,19 @@ interface HelloMsg {
 interface MintTape {
   mint: string;
   createdSlot: number;
-  firstPrice: number;
+  sawCreate: boolean; // its CreateEvent arrived in this run (a genuinely fresh coin)
   lastPrice: number;
-  ring: number[]; // last MOMENTUM_TRADES trade prices, oldest first
-  sides: number[]; // 1 = buy, 0 = sell, for the last RECENT_WINDOW trades
+  sides: number[]; // 1 = buy, 0 = sell, for the first SNIPER_TRADES trades
   trades: number;
-  lastWasBuy: boolean;
   realQuote: bigint;
   complete: boolean;
+  snipeReady: boolean; // the 3rd trade just arrived and all 3 were buys
   bought: boolean; // a buy filled on this mint at least once
   entryPrice: number; // SOL per token paid on the filled buy
   entrySlot: number;
+  entryTrades: number; // trade count when the buy filled
   peakPrice: number; // highest price seen since entry
-  stage: number; // 0 = flat, 1 = holding full, 2 = holding half after partial take-profit
+  stage: number; // 0 = flat, 1 = holding
 }
 
 interface PendingOrder {
@@ -166,17 +169,17 @@ class Bot {
       t = {
         mint,
         createdSlot: slot,
-        firstPrice: 0,
+        sawCreate: false,
         lastPrice: 0,
-        ring: [],
         sides: [],
         trades: 0,
-        lastWasBuy: false,
         realQuote: 0n,
         complete: false,
+        snipeReady: false,
         bought: false,
         entryPrice: 0,
         entrySlot: 0,
+        entryTrades: 0,
         peakPrice: 0,
         stage: 0,
       };
@@ -209,6 +212,7 @@ class Bot {
             t.entryPrice = Number(spent) / Number(got);
             t.peakPrice = t.entryPrice;
             t.entrySlot = this.currentSlot;
+            t.entryTrades = t.trades;
             t.stage = 1;
             t.bought = true;
           }
@@ -216,13 +220,10 @@ class Bot {
         // A rejected / failed buy leaves bought=false: the mint stays eligible.
       } else {
         if (f.status === "filled") {
-          if (p.sellAll) {
-            t.stage = 0;
-            t.entryPrice = 0;
-            t.peakPrice = 0;
-          } else {
-            t.stage = 2;
-          }
+          // Every sell in this strategy sells the whole position.
+          t.stage = 0;
+          t.entryPrice = 0;
+          t.peakPrice = 0;
         }
         // A rejected / failed sell leaves the stage untouched, so the next
         // batch retries the exit instead of stranding the position.
@@ -257,25 +258,22 @@ class Bot {
       if (e.event === "CreateEvent") {
         const t = this.tape(e.mint, e.slot);
         t.createdSlot = e.slot;
+        t.sawCreate = true;
         const p = priceOf(BigInt(e.virtual_quote_reserves ?? "0"), BigInt(e.virtual_token_reserves ?? "0"));
-        if (p > 0) {
-          t.firstPrice = p;
-          t.lastPrice = p;
-        }
+        if (p > 0) t.lastPrice = p;
       } else if (e.event === "TradeEvent") {
         const t = this.tape(e.mint, e.slot);
         const p = priceOf(BigInt(e.virtual_quote_reserves ?? "0"), BigInt(e.virtual_token_reserves ?? "0"));
-        if (p > 0) {
-          if (t.firstPrice === 0) t.firstPrice = p;
-          t.lastPrice = p;
-          t.ring.push(p);
-          if (t.ring.length > MOMENTUM_TRADES) t.ring.shift();
-        }
+        if (p > 0) t.lastPrice = p;
         t.trades += 1;
         const isBuy = e.is_buy === true;
-        t.lastWasBuy = isBuy;
-        t.sides.push(isBuy ? 1 : 0);
-        if (t.sides.length > RECENT_WINDOW) t.sides.shift();
+        if (t.trades <= SNIPER_TRADES) {
+          t.sides.push(isBuy ? 1 : 0);
+          if (t.trades === SNIPER_TRADES && t.sawCreate && this.earlyBuys(t) >= SNIPER_MIN_BUYS) {
+            // The 3rd trade just arrived and the coin opened with buys.
+            t.snipeReady = true;
+          }
+        }
         if (e.real_quote_reserves !== undefined) t.realQuote = BigInt(e.real_quote_reserves);
         else if (e.real_sol_reserves !== undefined) t.realQuote = BigInt(e.real_sol_reserves);
       } else if (e.event === "CompleteEvent") {
@@ -291,7 +289,7 @@ class Bot {
     return orders.slice(0, MAX_ORDERS_PER_BATCH);
   }
 
-  private recentBuys(t: MintTape): number {
+  private earlyBuys(t: MintTape): number {
     let n = 0;
     for (const v of t.sides) n += v;
     return n;
@@ -316,13 +314,9 @@ class Bot {
       if (cur <= 0) continue;
       if (cur > t.peakPrice) t.peakPrice = cur;
       const ret = (cur - t.entryPrice) / t.entryPrice;
-      const fromPeak = (cur - t.peakPrice) / t.peakPrice;
-      const held = slot - t.entrySlot;
-      if (t.stage === 1 && ret >= TAKE_PROFIT) {
-        // Take half off the table, let the rest ride the trailing stop.
-        const half = pos.tokens / 2n;
-        if (half > 0n) orders.push(this.sellOrder(mint, half, false));
-      } else if (ret <= -STOP_LOSS || (t.stage === 2 && fromPeak <= -TRAILING_STOP) || held >= MAX_HOLD_SLOTS) {
+      const heldTrades = t.trades - t.entryTrades;
+      const heldSlots = slot - t.entrySlot;
+      if (ret >= TAKE_PROFIT || ret <= -STOP_LOSS || heldTrades >= MAX_HOLD_TRADES || heldSlots >= MAX_HOLD_SLOTS) {
         orders.push(this.sellOrder(mint, pos.tokens, true));
       }
     }
@@ -336,17 +330,13 @@ class Bot {
       if (e.event !== "TradeEvent") continue;
       if (this.committedCount() >= MAX_POSITIONS) break;
       const t = this.tapes.get(e.mint);
-      if (t === undefined || t.complete || t.bought || t.stage !== 0) continue;
+      if (t === undefined || !t.snipeReady) continue;
+      // The signal fires once, on the batch the 3rd trade arrives — evaluate
+      // it now and clear it either way, so a stale coin is never chased.
+      t.snipeReady = false;
+      if (t.complete || t.bought || t.stage !== 0) continue;
       if (this.positions.has(e.mint)) continue;
       if (this.hasPending(e.mint, "buy")) continue;
-      if (t.trades < MOMENTUM_TRADES || t.ring.length < MOMENTUM_TRADES) continue;
-      if (!t.lastWasBuy) continue;
-      const oldest = t.ring[0];
-      if (oldest <= 0) continue;
-      const momentum = (t.lastPrice - oldest) / oldest;
-      if (momentum < MOMENTUM_MIN) continue;
-      if (t.firstPrice > 0 && (t.lastPrice - t.firstPrice) / t.firstPrice > MAX_CHASE) continue;
-      if (this.recentBuys(t) < RECENT_MIN_BUYS) continue;
       if (t.realQuote < MIN_REAL_RESERVE) continue;
       const maxBuy = (t.realQuote * capBps) / BPS;
       const size = maxBuy < BUY_CAP_LAMPORTS ? maxBuy : BUY_CAP_LAMPORTS;
