@@ -129,6 +129,7 @@ interface MintTape {
   realQuote: bigint;
   complete: boolean;
   bought: boolean; // a buy filled on this mint at least once
+  fadeSignalSlot: number; // slot the fade signal was first seen (0 = no live signal)
   entryPrice: number; // SOL per token paid on the filled buy
   entrySlot: number;
   peakPrice: number; // highest price seen since entry
@@ -178,6 +179,7 @@ class Bot {
         realQuote: 0n,
         complete: false,
         bought: false,
+        fadeSignalSlot: 0,
         entryPrice: 0,
         entrySlot: 0,
         peakPrice: 0,
@@ -343,14 +345,27 @@ class Bot {
       if (this.positions.has(e.mint)) continue;
       if (this.hasPending(e.mint, "buy")) continue;
       if (t.trades < MOMENTUM_TRADES || t.ring.length < MOMENTUM_TRADES) continue;
-      if (!t.lastWasBuy) continue;
       const oldest = t.ring[0];
       if (oldest <= 0) continue;
       const momentum = (t.lastPrice - oldest) / oldest;
-      if (momentum > -MOMENTUM_MIN) continue; // fade: only buy a dip of >= 6% over the ring
-      if (t.firstPrice > 0 && (t.lastPrice - t.firstPrice) / t.firstPrice > MAX_CHASE) continue;
-      if (this.recentBuys(t) < RECENT_MIN_BUYS) continue;
-      if (t.realQuote < MIN_REAL_RESERVE) continue;
+      // Fade signal: dip >= 6% over the ring, buy pressure returning, liquid.
+      const signal =
+        t.lastWasBuy &&
+        momentum <= -MOMENTUM_MIN &&
+        !(t.firstPrice > 0 && (t.lastPrice - t.firstPrice) / t.firstPrice > MAX_CHASE) &&
+        this.recentBuys(t) >= RECENT_MIN_BUYS &&
+        t.realQuote >= MIN_REAL_RESERVE;
+      if (!signal) {
+        t.fadeSignalSlot = 0; // a lapsed signal is not a confirmation
+        continue;
+      }
+      // Stricter confirmation: the signal must still be live on a second,
+      // later batch (within 100 slots) before any orders go out.
+      if (t.fadeSignalSlot === 0 || batch.slot <= t.fadeSignalSlot || batch.slot - t.fadeSignalSlot > 100) {
+        t.fadeSignalSlot = batch.slot;
+        continue;
+      }
+      t.fadeSignalSlot = 0;
       const maxBuy = (t.realQuote * capBps) / BPS;
       const size = maxBuy < BUY_CAP_LAMPORTS ? maxBuy : BUY_CAP_LAMPORTS;
       if (size < MIN_BUY_LAMPORTS) continue;
