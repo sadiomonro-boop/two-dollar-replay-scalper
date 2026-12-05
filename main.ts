@@ -1,12 +1,15 @@
 // Two Dollars, One Replay — paper trading bot for the pump.fun replay harness.
 //
-// Strategy: early-momentum scalping on bonding curves.
+// Strategy: fade-the-dip scalping on bonding curves.
 //   * Watch every TradeEvent. For each mint keep a short price ring (last 8 trades),
 //     the buy/sell sides of the last 5 trades, and the latest reserves.
-//   * Buy when a mint shows real momentum (price up >= 6% over its last 8 trades,
-//     at least 3 of the last 5 trades buys, last trade a buy) and is liquid enough
-//     that one order can be >= 0.015 SOL (real SOL reserve >= 2 SOL, since one order
-//     may spend at most 1% of the real reserve).
+//   * Buy when a mint has dipped >= 6% over its last 8 trades but buy pressure
+//     is returning (last trade a buy, at least 3 of the last 5 trades buys) and
+//     it is liquid enough that one order can be >= 0.015 SOL (real SOL reserve
+//     >= 2 SOL, since one order may spend at most 1% of the real reserve).
+//     The v1 momentum-chase entry lost -1.214 SOL on dev with a 90% interval
+//     entirely below zero, so this variant inverts the entry: fade the dip
+//     instead of chasing the pump, same exits as v1.
 //   * Size: min(0.08 SOL, 1% of real reserve), one buy per mint, max 5 open positions.
 //   * Exit: sell half at +20% (take profit), sell the rest on a 10% trailing stop
 //     from the peak, a hard -8% stop-loss, or after 1200 slots (~8 minutes).
@@ -32,8 +35,8 @@ const BPS = 10_000n;
 const BUY_CAP_LAMPORTS = 80_000_000n; // 0.08 SOL: largest single buy
 const MIN_BUY_LAMPORTS = 15_000_000n; // 0.015 SOL: smallest buy worth the fees
 const MIN_REAL_RESERVE = 2_000_000_000n; // 2 SOL: so 1% of it clears MIN_BUY
-const MOMENTUM_TRADES = 8; // price ring length for the momentum read
-const MOMENTUM_MIN = 0.06; // +6% over the ring to qualify
+const MOMENTUM_TRADES = 8; // price ring length for the fade read
+const MOMENTUM_MIN = 0.06; // -6% over the ring to qualify (fade the dip)
 const RECENT_WINDOW = 5; // last N trades checked for buy pressure
 const RECENT_MIN_BUYS = 3; // ...at least this many of them buys
 const MAX_CHASE = 1.0; // skip a mint already up >100% from its first price
@@ -42,7 +45,7 @@ const TRAILING_STOP = 0.1; // -10% from the peak since entry: sell the rest
 const STOP_LOSS = 0.08; // -8% from entry: sell everything
 const MAX_HOLD_SLOTS = 1200; // ~8 minutes at ~0.4s per slot, then exit
 const BUY_SLIPPAGE_BPS = 500;
-const SELL_SLIPPAGE_BPS = 1000;
+const SELL_SLIPPAGE_BPS = 10000; // accept any fill: a filled exit at a bad price beats a stranded position in a dump
 const MAX_POSITIONS = 5;
 const MAX_ORDERS_PER_BATCH = 16;
 
@@ -344,7 +347,7 @@ class Bot {
       const oldest = t.ring[0];
       if (oldest <= 0) continue;
       const momentum = (t.lastPrice - oldest) / oldest;
-      if (momentum < MOMENTUM_MIN) continue;
+      if (momentum > -MOMENTUM_MIN) continue; // fade: only buy a dip of >= 6% over the ring
       if (t.firstPrice > 0 && (t.lastPrice - t.firstPrice) / t.firstPrice > MAX_CHASE) continue;
       if (this.recentBuys(t) < RECENT_MIN_BUYS) continue;
       if (t.realQuote < MIN_REAL_RESERVE) continue;
