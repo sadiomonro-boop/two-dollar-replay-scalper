@@ -356,7 +356,9 @@ class Bot {
       const momentum = (t.lastPrice - oldest) / oldest;
       // Quiet-window fallback: if fewer than 20 round trips have completed
       // after ~25,000 slots (~2.8 h), relax the entry thresholds so the
-      // 20-coin guardrail floor is still reachable in a quiet final window.
+      // 20-coin guardrail floor is still reachable in a quiet final window —
+      // and drop the second-batch confirmation, since in a quiet window the
+      // binding risk is missing the coin floor, not signal quality.
       const relaxed = this.roundTrips < 20 && this.firstSlot > 0 && batch.slot - this.firstSlot > 25000;
       const fadeMin = relaxed ? 0.04 : MOMENTUM_MIN;
       const minReserve = relaxed ? 1_000_000_000n : MIN_REAL_RESERVE;
@@ -372,12 +374,15 @@ class Bot {
         continue;
       }
       // Stricter confirmation: the signal must still be live on a second,
-      // later batch (within 100 slots) before any orders go out.
-      if (t.fadeSignalSlot === 0 || batch.slot <= t.fadeSignalSlot || batch.slot - t.fadeSignalSlot > 100) {
-        t.fadeSignalSlot = batch.slot;
-        continue;
+      // later batch (within 100 slots) before any orders go out. Skipped
+      // while the quiet-window fallback is active (see above).
+      if (!relaxed) {
+        if (t.fadeSignalSlot === 0 || batch.slot <= t.fadeSignalSlot || batch.slot - t.fadeSignalSlot > 100) {
+          t.fadeSignalSlot = batch.slot;
+          continue;
+        }
+        t.fadeSignalSlot = 0;
       }
-      t.fadeSignalSlot = 0;
       const maxBuy = (t.realQuote * capBps) / BPS;
       const size = maxBuy < BUY_CAP_LAMPORTS ? maxBuy : BUY_CAP_LAMPORTS;
       if (size < MIN_BUY_LAMPORTS) continue;
