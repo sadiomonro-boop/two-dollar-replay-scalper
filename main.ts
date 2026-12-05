@@ -12,8 +12,14 @@
 //     60 trades) — a narrow stop just pays the latency twice. A latency-aware
 //     replay of the same signal says wide exits earn ~+9.5% per trade net of
 //     fees, narrow ones ~+0.5%.
-//   * Sells never refuse on slippage: a sell rejected in a dump and retried a
-//     batch later fills far below the stop, so exits accept any fill price.
+//   * Buys and sells never refuse on slippage. The v1 sniper capped buy slippage
+//     at 5%: a buy whose fill would be >5% worse than the decision price was
+//     rejected — which is exactly the coins that kept pumping in the 2-slot
+//     latency window. The fills that survived were the pumps that had already
+//     stalled, i.e. adverse selection against the signal itself. Accepting any
+//     fill price reproduces what the latency-aware replay assumes. A sell
+//     rejected in a dump and retried a batch later fills far below the stop,
+//     for the same reason.
 //   * Watch every TradeEvent. For each mint created in this run, keep the sides
 //     of its first trades and the latest reserves.
 //   * Buy on the batch where a mint's 3rd trade arrives, when all 3 trades are
@@ -52,7 +58,7 @@ const TAKE_PROFIT = 0.6; // +60%: sell everything
 const STOP_LOSS = 0.15; // -15% from entry: sell everything
 const MAX_HOLD_TRADES = 60; // 60 further trades after entry, then exit
 const MAX_HOLD_SLOTS = 3600; // ~24 minutes at ~0.4s per slot, then exit
-const BUY_SLIPPAGE_BPS = 500;
+const BUY_SLIPPAGE_BPS = 10000; // never refuse a buy: a 5% cap rejected exactly the pumps that kept running in the latency window
 const SELL_SLIPPAGE_BPS = 10000; // never refuse a sell: a rejected exit in a dump fills far worse on retry
 const MAX_POSITIONS = 5;
 const MAX_ORDERS_PER_BATCH = 16;

@@ -20,7 +20,7 @@ Measured on the dev window (128,058 events, 1,123 coins created in-window): a co
 
 - **Entry:** the mint's 3rd trade arrives, all 3 first trades are buys, the mint's CreateEvent was seen in this run, and the real SOL reserve is at least 1 SOL.
 - **Size:** min(0.08 SOL, 1% of the mint's real SOL reserve) per buy, at most 5 open positions, one buy per mint.
-- **Exit:** sell everything at +60%, at −15% from entry, or after 60 further trades / 3600 slots (~24 minutes), whichever comes first. Sells never refuse on slippage, so an exit in a dump always fills instead of retrying lower. Completed curves are closed by the harness.
+- **Exit:** sell everything at +60%, at −15% from entry, or after 60 further trades / 3600 slots (~24 minutes), whichever comes first. Buys and sells never refuse on slippage: a 5% buy cap rejected exactly the pumps that kept running in the 2-slot latency window, so the fills that survived were the stalled ones. Completed curves are closed by the harness.
 - **Determinism:** every decision comes only from the hello message and the batches; no clock, no environment, no unseeded randomness — the two graded executions produce byte-identical action logs.
 
 ---
