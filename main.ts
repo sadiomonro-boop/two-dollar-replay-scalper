@@ -157,6 +157,8 @@ class Bot {
   private nextId = 1;
   private txFee = 0n;
   private currentSlot = 0;
+  private firstSlot = 0; // slot of the first batch seen (quiet-window clock)
+  private roundTrips = 0; // filled full exits, for the quiet-window fallback
 
   onHello(hello: HelloMsg): void {
     this.hello = hello;
@@ -225,6 +227,7 @@ class Bot {
             t.stage = 0;
             t.entryPrice = 0;
             t.peakPrice = 0;
+            this.roundTrips += 1; // one full round trip completed
           } else {
             t.stage = 2;
           }
@@ -237,6 +240,7 @@ class Bot {
 
   onBatch(batch: BatchMsg): Order[] {
     this.currentSlot = batch.slot;
+    if (this.firstSlot === 0) this.firstSlot = batch.slot;
     this.cash = BigInt(batch.account.cash_lamports);
     this.positions.clear();
     for (const pos of batch.account.positions) {
@@ -350,13 +354,19 @@ class Bot {
       const oldest = t.ring[0];
       if (oldest <= 0) continue;
       const momentum = (t.lastPrice - oldest) / oldest;
-      // Fade signal: dip >= 6% over the ring, buy pressure returning, liquid.
+      // Quiet-window fallback: if fewer than 20 round trips have completed
+      // after ~25,000 slots (~2.8 h), relax the entry thresholds so the
+      // 20-coin guardrail floor is still reachable in a quiet final window.
+      const relaxed = this.roundTrips < 20 && this.firstSlot > 0 && batch.slot - this.firstSlot > 25000;
+      const fadeMin = relaxed ? 0.04 : MOMENTUM_MIN;
+      const minReserve = relaxed ? 1_000_000_000n : MIN_REAL_RESERVE;
+      // Fade signal: dip >= fadeMin over the ring, buy pressure returning, liquid.
       const signal =
         t.lastWasBuy &&
-        momentum <= -MOMENTUM_MIN &&
+        momentum <= -fadeMin &&
         !(t.firstPrice > 0 && (t.lastPrice - t.firstPrice) / t.firstPrice > MAX_CHASE) &&
         this.recentBuys(t) >= RECENT_MIN_BUYS &&
-        t.realQuote >= MIN_REAL_RESERVE;
+        t.realQuote >= minReserve;
       if (!signal) {
         t.fadeSignalSlot = 0; // a lapsed signal is not a confirmation
         continue;
