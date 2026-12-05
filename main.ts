@@ -252,45 +252,27 @@ class Bot {
 
     this.applyFills(batch.fills);
 
-    // Marks first: latest reserves for held / pending mints.
+    // Marks first: latest reserves for held / pending mints. One bad mark
+    // is skipped, never aborts the run.
     for (const m of batch.marks) {
-      const t = this.tapes.get(m.mint);
-      if (t === undefined) continue;
-      const p = priceOf(BigInt(m.virtual_quote_reserves), BigInt(m.virtual_token_reserves));
-      if (p > 0) t.lastPrice = p;
-      t.realQuote = BigInt(m.real_quote_reserves);
+      try {
+        const t = this.tapes.get(m.mint);
+        if (t === undefined) continue;
+        const p = priceOf(BigInt(m.virtual_quote_reserves), BigInt(m.virtual_token_reserves));
+        if (p > 0) t.lastPrice = p;
+        t.realQuote = BigInt(m.real_quote_reserves);
+      } catch (err) {
+        console.error(`skipping malformed mark for ${m.mint}: ${err instanceof Error ? err.message : String(err)}`);
+      }
     }
 
-    // Then this batch's events, in chain order.
+    // Then this batch's events, in chain order. One bad event is skipped,
+    // never aborts the run.
     for (const e of batch.events) {
-      if (e.event === "CreateEvent") {
-        const t = this.tape(e.mint, e.slot);
-        t.createdSlot = e.slot;
-        const p = priceOf(BigInt(e.virtual_quote_reserves ?? "0"), BigInt(e.virtual_token_reserves ?? "0"));
-        if (p > 0) {
-          t.firstPrice = p;
-          t.lastPrice = p;
-        }
-      } else if (e.event === "TradeEvent") {
-        const t = this.tape(e.mint, e.slot);
-        const p = priceOf(BigInt(e.virtual_quote_reserves ?? "0"), BigInt(e.virtual_token_reserves ?? "0"));
-        if (p > 0) {
-          if (t.firstPrice === 0) t.firstPrice = p;
-          t.lastPrice = p;
-          t.ring.push(p);
-          if (t.ring.length > MOMENTUM_TRADES) t.ring.shift();
-        }
-        t.trades += 1;
-        const isBuy = e.is_buy === true;
-        t.lastWasBuy = isBuy;
-        t.sides.push(isBuy ? 1 : 0);
-        if (t.sides.length > RECENT_WINDOW) t.sides.shift();
-        if (e.real_quote_reserves !== undefined) t.realQuote = BigInt(e.real_quote_reserves);
-        else if (e.real_sol_reserves !== undefined) t.realQuote = BigInt(e.real_sol_reserves);
-      } else if (e.event === "CompleteEvent") {
-        const t = this.tape(e.mint, e.slot);
-        t.complete = true;
-        t.stage = 0;
+      try {
+        this.applyEvent(e);
+      } catch (err) {
+        console.error(`skipping malformed event for ${e.mint}: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
 
@@ -298,6 +280,40 @@ class Bot {
     this.planExits(orders, batch.slot);
     this.planEntries(orders, batch);
     return orders.slice(0, MAX_ORDERS_PER_BATCH);
+  }
+
+  // One chain event, applied to its mint's tape. Throws on malformed
+  // numeric fields; the caller in onBatch catches that per event.
+  private applyEvent(e: ChainEvent): void {
+    if (e.event === "CreateEvent") {
+      const t = this.tape(e.mint, e.slot);
+      t.createdSlot = e.slot;
+      const p = priceOf(BigInt(e.virtual_quote_reserves ?? "0"), BigInt(e.virtual_token_reserves ?? "0"));
+      if (p > 0) {
+        t.firstPrice = p;
+        t.lastPrice = p;
+      }
+    } else if (e.event === "TradeEvent") {
+      const t = this.tape(e.mint, e.slot);
+      const p = priceOf(BigInt(e.virtual_quote_reserves ?? "0"), BigInt(e.virtual_token_reserves ?? "0"));
+      if (p > 0) {
+        if (t.firstPrice === 0) t.firstPrice = p;
+        t.lastPrice = p;
+        t.ring.push(p);
+        if (t.ring.length > MOMENTUM_TRADES) t.ring.shift();
+      }
+      t.trades += 1;
+      const isBuy = e.is_buy === true;
+      t.lastWasBuy = isBuy;
+      t.sides.push(isBuy ? 1 : 0);
+      if (t.sides.length > RECENT_WINDOW) t.sides.shift();
+      if (e.real_quote_reserves !== undefined) t.realQuote = BigInt(e.real_quote_reserves);
+      else if (e.real_sol_reserves !== undefined) t.realQuote = BigInt(e.real_sol_reserves);
+    } else if (e.event === "CompleteEvent") {
+      const t = this.tape(e.mint, e.slot);
+      t.complete = true;
+      t.stage = 0;
+    }
   }
 
   private recentBuys(t: MintTape): number {
@@ -427,18 +443,33 @@ async function main(): Promise<void> {
 
   const handleLine = async (line: string): Promise<void> => {
     if (line.trim() === "") return;
-    const msg = JSON.parse(line) as { type?: string };
+    let msg: { type?: string };
+    try {
+      msg = JSON.parse(line) as { type?: string };
+    } catch (err) {
+      console.error(`skipping malformed line: ${err instanceof Error ? err.message : String(err)}`);
+      return;
+    }
     if (msg.type === "hello") {
       bot.onHello(msg as unknown as HelloMsg);
     } else if (msg.type === "batch") {
       const batch = msg as unknown as BatchMsg;
-      const orders = bot.onBatch(batch);
+      let orders: Order[];
+      try {
+        orders = bot.onBatch(batch);
+      } catch (err) {
+        // Never abort the run or break the one-reply-per-batch protocol:
+        // log the failure and answer this batch with no orders.
+        console.error(`batch ${batch.seq} failed: ${err instanceof Error ? err.message : String(err)}`);
+        orders = [];
+      }
       const reply = JSON.stringify({ type: "reply", seq: batch.seq, orders });
       await writeOut(reply + "\n");
     } else if (msg.type === "done") {
       done = true;
     } else {
-      throw new Error(`unknown message type: ${String(msg.type)}`);
+      // Unknown message types are logged to stderr and ignored, never fatal.
+      console.error(`unknown message type: ${String(msg.type)} (ignored)`);
     }
   };
 
