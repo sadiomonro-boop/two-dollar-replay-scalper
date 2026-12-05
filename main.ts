@@ -327,7 +327,9 @@ class Bot {
         // Take half off the table, let the rest ride the trailing stop.
         const half = pos.tokens / 2n;
         if (half > 0n) orders.push(this.sellOrder(mint, half, false));
-      } else if (ret <= -STOP_LOSS || (t.stage === 2 && fromPeak <= -TRAILING_STOP) || held >= MAX_HOLD_SLOTS) {
+      } else if (ret <= -STOP_LOSS || (t.stage === 2 && fromPeak <= -TRAILING_STOP) || (ret >= 0.10 && fromPeak <= -TRAILING_STOP) || held >= MAX_HOLD_SLOTS) {
+        // Stage-1 ratchet: a winner that peaked above +10% and retraced 10%
+        // from its peak exits now instead of riding back to the -8% stop.
         orders.push(this.sellOrder(mint, pos.tokens, true));
       }
     }
